@@ -15,7 +15,7 @@ from scripts.eval_benchmark import build_observation, load_smolvla
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="SmolVLA 交互式 GUI 闭环演示与自定义指令测试")
-    parser.add_argument("--ckpt-path", type=str, default="./ckpt/smolvla_v3", help="SmolVLA checkpoint 目录")
+    parser.add_argument("--ckpt-path", type=str, default="./ckpt/smolvla_v3_600", help="SmolVLA checkpoint 目录")
     parser.add_argument("--num-episodes", type=int, default=5, help="连续演示回合数")
     parser.add_argument("--max-steps", type=int, default=400, help="单回合最大步数（20Hz 下 400 步=20s）")
     parser.add_argument("--seed", type=int, default=None, help="起始随机种子（默认每回合随机）")

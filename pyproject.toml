@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vla-mujoco-sorting"
 version = "0.2.0"
-description = "Language-Conditioned 3D Obstacle-Crossing Manipulation & OOD Evaluation Benchmark with MuJoCo and SmolVLA"
+description = "Language-Conditioned 3D Obstacle-Crossing Manipulation & ID + Visual-OOD Closed-Loop Evaluation with MuJoCo and SmolVLA"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
