@@ -52,6 +52,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--n-action-steps", type=int, default=15, help="推理时每次连续执行的动作步数")
     parser.add_argument("--steps", type=int, default=10000, help="总训练迭代步数")
     parser.add_argument("--batch-size", type=int, default=16, help="单步训练批次大小")
+    parser.add_argument("--grad-accum-steps", type=int, default=1, help="梯度累积步数（用于大有效批次训练）")
     parser.add_argument("--lr", type=float, default=None, help="学习率（默认沿用模型配置 1e-4）")
     parser.add_argument("--warmup-steps", type=int, default=500, help="线性 Warmup 步数")
 
@@ -87,7 +88,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="对主视角开启视觉增强（亮度抖动 0.2 + 高斯噪声 0.02 + 随机遮挡 0.15）",
     )
+    parser.add_argument("--aug-color-jitter", type=float, default=0.0, help="主视角亮度抖动幅度（0 表示关闭）")
+    parser.add_argument("--aug-noise-std", type=float, default=0.0, help="主视角高斯噪声标准差（0 表示关闭）")
+    parser.add_argument("--aug-erasing-prob", type=float, default=0.0, help="主视角随机遮挡概率（0 表示关闭）")
     parser.add_argument("--aug-wrist", action="store_true", help="同时对腕部视角施加 0.5x 增强")
+    parser.add_argument("--save-every", type=int, default=0, help="可选：每隔 N 步保存一次中间检查点（0 表示仅保存最终权重）")
     parser.add_argument("--val-episodes", type=int, default=4, help="留出最后 N 条轨迹作为验证集")
     parser.add_argument("--seed", type=int, default=42, help="随机种子")
     parser.add_argument("--log-freq", type=int, default=50, help="日志打印间隔步数")
@@ -135,18 +140,23 @@ def main() -> None:
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=0,
+        num_workers=4 if device.type == "cuda" else 0,
+        persistent_workers=(device.type == "cuda"),
         pin_memory=device.type != "cpu",
         drop_last=True,
     )
 
+    cj = max(args.aug_color_jitter, 0.2) if args.image_aug else args.aug_color_jitter
+    ns = max(args.aug_noise_std, 0.02) if args.image_aug else args.aug_noise_std
+    ep_prob = max(args.aug_erasing_prob, 0.15) if args.image_aug else args.aug_erasing_prob
     augmentor = VisualAugmentor(
-        color_jitter=0.2 if args.image_aug else 0.0,
-        noise_std=0.02 if args.image_aug else 0.0,
-        erasing_prob=0.15 if args.image_aug else 0.0,
+        color_jitter=cj,
+        noise_std=ns,
+        erasing_prob=ep_prob,
         augment_wrist=args.aug_wrist,
     )
 
+    grad_accum = max(1, args.grad_accum_steps)
     trainable_params = [p for p in policy.parameters() if p.requires_grad]
     lr = args.lr if args.lr is not None else cfg.optimizer_lr
     optimizer = torch.optim.AdamW(
@@ -165,34 +175,44 @@ def main() -> None:
     print(
         f"[Train SmolVLA] pretrained={args.pretrained_path} | device={device.type} | "
         f"trainable={n_train / 1e6:.1f}M/{n_total / 1e6:.1f}M | "
-        f"expert_only={args.train_expert_only} | chunk={args.chunk_size}/{args.n_action_steps} | "
-        f"val_eps={val_ep_ids} | image_aug={args.image_aug} (wrist={args.aug_wrist})"
+        f"expert_only={args.train_expert_only} | freeze_vision={args.freeze_vision_encoder} | "
+        f"batch={args.batch_size}x{grad_accum} | chunk={args.chunk_size}/{args.n_action_steps} | "
+        f"val_eps={val_ep_ids} | aug=({cj},{ns},{ep_prob}) (wrist={args.aug_wrist})"
     )
 
     # 4. 标准 PyTorch 训练主循环
     data_iter = iter(dataloader)
     for step in range(1, args.steps + 1):
-        try:
-            batch = next(data_iter)
-        except StopIteration:
-            data_iter = iter(dataloader)
-            batch = next(data_iter)
-
-        batch = augmentor(batch)
-        inp_batch = preprocessor(batch)
-
         optimizer.zero_grad(set_to_none=True)
-        loss, _ = policy.forward(inp_batch)
-        loss.backward()
+        accum_loss = 0.0
+        for _ in range(grad_accum):
+            try:
+                batch = next(data_iter)
+            except StopIteration:
+                data_iter = iter(dataloader)
+                batch = next(data_iter)
+
+            batch = augmentor(batch)
+            inp_batch = preprocessor(batch)
+
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                loss, _ = policy.forward(inp_batch)
+            (loss / grad_accum).backward()
+            accum_loss += float(loss.detach().item()) / grad_accum
+
         torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=10.0)
         optimizer.step()
         scheduler.step()
 
         if step == 1 or step % args.log_freq == 0 or step == args.steps:
             cur_lr = float(scheduler.get_last_lr()[0])
-            loss_val = float(loss.detach().item())
-            logger.log(step=step, loss=loss_val, lr=cur_lr)
-            print(f"step {step:6d}/{args.steps} | loss: {loss_val:.4f} | lr: {cur_lr:.2e}")
+            logger.log(step=step, loss=accum_loss, lr=cur_lr)
+            print(f"step {step:6d}/{args.steps} | loss: {accum_loss:.4f} | lr: {cur_lr:.2e}")
+
+        if args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
+            step_dir = save_dir / f"step_{step}"
+            save_artifacts(step_dir, policy, preprocessor, postprocessor)
+            print(f"[Checkpoint] Saved intermediate checkpoint to: {step_dir}")
 
     # 5. 保存权重、训练曲线并在留出验证集上做开环 MAE 评估
     save_artifacts(save_dir, policy, preprocessor, postprocessor)

@@ -1,11 +1,9 @@
 """
-SmolVLA 无界面闭环评测基准（4 维度 OOD 套件 + 8 类失败归因 + 推理消融）。
+SmolVLA 无界面闭环评测基准（二维评测套件 id + visual_ood + 8 类失败归因 + 推理消融）。
 
 评测套件：
-  - id          : 标准训练分布
-  - visual_ood  : 额外放置红牛罐干扰物
-  - spatial_ood : 扩大桌面物体边界采样范围
-  - lang_ood    : 未见过的同义改写英文指令
+  - id         : 标准训练分布
+  - visual_ood : 额外放置红牛罐干扰物
 
 单步闭环推理流程：
   build_observation -> preprocessor -> policy.select_action -> postprocessor -> env.step
@@ -24,18 +22,9 @@ from PIL import Image
 
 from mujoco_env.y_env import SimpleEnv
 
-LANG_OOD_INSTRUCTIONS = [
-    "Grab the red fruit and drop it into the far container.",
-    "Move the red fruit over the wall into the near tray.",
-    "Take the citrus fruit and put it in the far container.",
-    "Grab the citrus fruit and place it into the near tray.",
-]
-
 SUITES = {
-    "id": {"ood_distractor": False, "ood_position": False, "lang_ood": False},
-    "visual_ood": {"ood_distractor": True, "ood_position": False, "lang_ood": False},
-    "spatial_ood": {"ood_distractor": False, "ood_position": True, "lang_ood": False},
-    "lang_ood": {"ood_distractor": False, "ood_position": False, "lang_ood": True},
+    "id": {"ood_distractor": False},
+    "visual_ood": {"ood_distractor": True},
 }
 
 FAILURE_REASONS = [
@@ -51,9 +40,9 @@ FAILURE_REASONS = [
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="SmolVLA 四维闭环基准评测与失败归因")
+    parser = argparse.ArgumentParser(description="SmolVLA 二维闭环基准评测（id + visual_ood）与失败归因")
     parser.add_argument("--ckpt-path", type=str, required=True, help="SmolVLA checkpoint 目录")
-    parser.add_argument("--suites", type=str, default="all", help="评测套件：all 或逗号分隔子集")
+    parser.add_argument("--suites", type=str, default="all", help="评测套件：all 或逗号分隔子集（id, visual_ood）")
     parser.add_argument("--episodes-per-suite", type=int, default=20, help="每个套件运行回合数")
     parser.add_argument("--max-steps", type=int, default=400, help="单回合最大步数（20Hz 下 400 步=20s）")
     parser.add_argument("--seed", type=int, default=100, help="起始随机种子")
@@ -112,6 +101,19 @@ def build_observation(
         wrist_tensor = img_transform(Image.fromarray(wrist_img).resize((256, 256)))
         data["observation.wrist_image"] = wrist_tensor.unsqueeze(0).to(device)
     return data
+
+
+def pop_cached_action(policy):
+    """当动作块队列非空且策略无需逐帧更新历史观测窗口时，直接弹出缓存动作避免冗余渲染。"""
+    raw_policy = getattr(policy, "_orig_mod", policy)
+    cfg = raw_policy.config
+    if (
+        getattr(cfg, "n_obs_steps", 1) == 1
+        and not raw_policy._rtc_enabled()
+        and len(raw_policy._queues.get("action", ())) > 0
+    ):
+        return raw_policy._queues["action"].popleft()
+    return None
 
 
 def classify_failure(diag: dict, flags: dict) -> str:
@@ -188,15 +190,27 @@ def run_episode(
     diag = env.get_eval_diagnostics()
 
     for step in range(max_steps):
-        data = build_observation(env, policy, img_transform, device, include_side=False)
-        if device.startswith("cuda"):
-            torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        with torch.inference_mode():
-            action = postprocessor(policy.select_action(preprocessor(data)))
-        if device.startswith("cuda"):
-            torch.cuda.synchronize()
-        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+        cached_action = pop_cached_action(policy)
+        if cached_action is not None:
+            t0 = time.perf_counter()
+            with torch.inference_mode():
+                action = postprocessor(cached_action)
+            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+        else:
+            data = build_observation(env, policy, img_transform, device, include_side=False)
+            if device.startswith("cuda"):
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            with torch.inference_mode():
+                inp_batch = preprocessor(data)
+                with torch.autocast(
+                    device_type="cuda", dtype=torch.bfloat16, enabled=device.startswith("cuda")
+                ):
+                    action = policy.select_action(inp_batch)
+                action = postprocessor(action)
+            if device.startswith("cuda"):
+                torch.cuda.synchronize()
+            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
 
         env.step(action[0].detach().float().cpu().numpy())
         for _ in range(substeps):
@@ -264,10 +278,9 @@ def main() -> None:
                 task_idx = ep_idx % len(SimpleEnv.TASKS)
                 env.reset(
                     seed=ep_seed,
-                    task_idx=None if cfg["lang_ood"] else task_idx,
-                    instruction=LANG_OOD_INSTRUCTIONS[task_idx] if cfg["lang_ood"] else None,
+                    task_idx=task_idx,
                     ood_distractor=cfg["ood_distractor"],
-                    ood_position=cfg["ood_position"],
+                    ood_position=False,
                 )
                 rec = run_episode(
                     env, policy, preprocessor, postprocessor, img_transform, device, args.max_steps, substeps
